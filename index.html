@@ -676,7 +676,7 @@ function candidates(t){
   (t.places||[]).forEach(p => {
     if (p.cat === 'food' || taken.has(p.name)) return; // Märkte werden als Mittagsziel genutzt
     const want = interests.includes(p.cat) || (p.cat === 'kultur') || (p.cat === 'familie' && t.type === 'familie');
-    list.push({t:p.name, d:PLACE_DESC[p.cat] || '', cat:p.cat, dur:CAT_DUR[p.cat] || 60, score:(p.score||0) + (interests.includes(p.cat) ? 6 : want ? 1 : -4),
+    list.push({t:p.name, d:(p.info ? p.info[0].toUpperCase() + p.info.slice(1) + '. ' : '') + (PLACE_DESC[p.cat] || ''), cat:p.cat, dur:p.dur || CAT_DUR[p.cat] || 60, score:(p.score||0) + (interests.includes(p.cat) ? 6 : want ? 1 : -4),
       lat:p.lat, lon:p.lon, oh:p.oh, map:mapsQ(p.name + (city?', '+city:'')), real:true});
   });
   const generic = [...(TYPE_IDEAS[t.type]||[]).map(x => ({...x, cat:t.type})), ...interests.filter(k => k !== 'food').flatMap(k => (IDEAS[k]||[]).map(x => ({...x, cat:k})))];
@@ -693,6 +693,7 @@ function planDay(t, date, ws, we, ctx, locked = []){
   const nextBusy = m => busy.find(([a, b]) => b > m);
   let cur = ws, pos = ctx.pos;
   let lunch = ctx.lunchDone || false, dinner = false;
+  const dayCats = {};
   const lunchOk = we - ws >= 180 && we > 12*60 && ws < 14*60;
   const dinnerOk = we >= 20*60;
   const add = (s, dur, title, desc, extra = {}) => { items.push({id:uid(), time:toT(s), end:toT(s+dur), dur, title, desc, done:false, ...extra}); };
@@ -735,13 +736,13 @@ function planDay(t, date, ws, we, ctx, locked = []){
       if (ctx.used.has(c.t)) continue;
       if (c.night && cur < 19*60) continue;
       const tr = travelOf(pos, c);
-      const full = Math.round(c.dur * P.mult);
-      const min = Math.max(25, Math.round(full * 0.6));
-      const fit = Math.min(full, avail - (c5(cur + tr.min) - cur));
+      const full = Math.max(20, Math.round(c.dur * P.mult / 5) * 5);
+      const min = Math.max(20, Math.round(full * 0.6 / 5) * 5);
+      const fit = Math.min(full, Math.floor((avail - (c5(cur + tr.min) - cur)) / 5) * 5);
       if (fit < min) continue;
       const s = c5(cur + tr.min);
       if (c.oh && !fitsOpen(c, date, s, s + fit)) continue;
-      let sc = c.score - tr.min * 0.25;
+      let sc = c.score - tr.min * 0.25 - (dayCats[c.cat] || 0) * 2.5;
       if (rainy && OUTDOOR.has(c.cat)) sc -= 6;
       if (rainy && c.cat === 'museen') sc += 4;
       if (c.cat === 'foto' && wx?.sunset){ const ss = toMin(wx.sunset); if (ss && Math.abs(s - (ss - 45)) < 60) sc += 8; }
@@ -754,8 +755,8 @@ function planDay(t, date, ws, we, ctx, locked = []){
       cur += gap + P.buf;
       continue;
     }
-    ctx.used.add(best.c.t);
-    const desc = best.c.d + (best.fit < Math.round(best.c.dur * P.mult) ? ' Gekürzt, damit der Plan aufgeht.' : '');
+    ctx.used.add(best.c.t); dayCats[best.c.cat] = (dayCats[best.c.cat] || 0) + 1;
+    const desc = best.c.d + (best.fit < Math.max(20, Math.round(best.c.dur * P.mult / 5) * 5) ? ' Gekürzt, damit der Plan aufgeht.' : '');
     add(best.s, best.fit, best.c.t, desc, {map:best.c.map, real:!!best.c.real, must:!!best.c.must, walk:best.tr.how, kind:'act'});
     cur = best.s + best.fit + P.buf;
     if (best.c.lat != null) pos = {lat:best.c.lat, lon:best.c.lon, name:best.c.t};
@@ -1058,11 +1059,38 @@ async function fetchWeather(t){
   const d = (await r.json()).daily;
   return {kind:'history', fetched:Date.now(), days:d.time.map((date,i) => ({date:addDays(t.start, i), code:d.weather_code[i], tmax:Math.round(d.temperature_2m_max[i]), tmin:Math.round(d.temperature_2m_min[i]), rain:(d.precipitation_sum[i]||0) >= 1 ? 60 : 10}))};
 }
-// Echte Sehenswürdigkeiten aus OpenStreetMap
-async function fetchPlaces(t){
-  if (t.dest?.lat == null) return [];
+// Echte Sehenswürdigkeiten: Wikipedia (schnell, mit Bekanntheit) + OpenStreetMap (Öffnungszeiten).
+// Beide frei und ohne Schlüssel. Fällt eine Quelle aus, reicht die andere.
+const WP_SKIP = /straße|strasse|allee|chaussee|\bweg\b|damm\b|bank|kreditinstitut|unternehmen|firma|konzern|verlag|zeitung|zeitschrift|sender|bahnhof|haltestelle|station|u-bahn|s-bahn|linie|bezirk|stadtteil|ortsteil|quartier in|stadt und|gemeinde|organisation|stiftung|verein|gesellschaft|schule|gymnasium|universität|hochschule|institut|krankenhaus|klinik|hotel|behörde|gericht|ministerium|botschaft|konsulat|partei|verwaltungs|büro|wohn|unternehmens|abgegangen|nicht erhalten|abgerissen|auflösung|orgel|kammer|haltepunkt|börse|fluss|river|person|street|road|avenue|company|bank|station|school|university|college|hospital|hotel|district|neighbourhood|borough|football|newspaper|agency|court|embassy|office/i;
+const WP_CAT = [
+  ['familie', /\bzoo|tierpark|aquarium|freizeitpark|modelleisenbahn|erlebnis|theme park|amusement/i],
+  ['museen', /museum|galerie|gallery|ausstellung|kunsthalle|kunstforum|planetarium/i],
+  ['natur', /park|garten|garden|grünanlage|\bsee\b|lake|ufer|promenade|strand|beach|wald|forest/i],
+  ['foto', /aussicht|viewpoint|aussichtsturm|observation/i],
+  ['food', /markthalle|wochenmarkt|fischmarkt|food market|\bmarket hall/i],
+  ['shopping', /einkaufs|passage|warenhaus|kaufhaus|shopping|department store/i],
+  ['kultur', /kirche|church|dom\b|kathedrale|cathedral|basilika|basilica|kloster|monastery|abbey|moschee|mosque|synagoge|synagogue|tempel|temple|rathaus|town hall|city hall|schloss|palace|\bburg\b|castle|fort|palast|denkmal|monument|memorial|mahnmal|brunnen|fountain|platz|square|\btor\b|gate|kontorhaus|bauwerk|gebäude|building|lagerhaus|speicher|hafen|harbou?r|port\b|brücke|bridge|theater|theatre|oper\b|opera|konzerthaus|concert|wahrzeichen|landmark|altstadt|old town|viertel|quarter|historisch|historic|turm|tower|leuchtturm|lighthouse/i]
+];
+const placeDur = (cat, d) => /platz|square|brunnen|fountain|denkmal|monument|memorial|mahnmal|\btor\b|gate|brücke|bridge/i.test(d) ? 25 : /kirche|church|dom\b|cathedral|rathaus|town hall|turm|tower/i.test(d) ? 45 : CAT_DUR[cat] || 60;
+async function wikiPlaces(t, lang = 'de'){
+  const {lat, lon} = t.dest;
+  const u = `https://${lang}.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=geosearch&ggscoord=${lat}|${lon}&ggsradius=4000&ggslimit=500&prop=coordinates|description|info&colimit=500`;
+  const r = await withTimeout(fetch(u), 10000);
+  if (!r.ok) throw new Error('wiki');
+  const pages = Object.values((await r.json()).query?.pages || {});
+  const out = [];
+  pages.forEach(p => {
+    const d = p.description || '', name = p.title.replace(/\s*\([^)]*\)$/, '');
+    if (!d || WP_SKIP.test(d) || name === t.dest.name || !p.coordinates?.[0]) return;
+    const c = WP_CAT.find(([, re]) => re.test(d)); if (!c) return;
+    const generic = c[0] === 'kultur' && !/kirche|church|dom\b|kathedrale|cathedral|rathaus|town hall|schloss|palace|castle|wahrzeichen|landmark|konzerthaus|theater|theatre|oper\b|opera|speicher|hafen|turm|tower|kontorhaus|altstadt|old town|historisch|historic/i.test(d);
+    out.push({name, cat:c[0], score:Math.round(Math.log10(p.length || 1000) * 3 - 6) - (generic ? 2 : 0), lat:p.coordinates[0].lat, lon:p.coordinates[0].lon, oh:null, dur:placeDur(c[0], d), info:d});
+  });
+  return out;
+}
+async function osmPlaces(t){
   const {lat, lon} = t.dest, A = r => `(around:${r},${lat},${lon})`;
-  const q = `[out:json][timeout:15];(
+  const q = `[out:json][timeout:12];(
     nwr${A(3000)}["tourism"~"^(attraction|museum|viewpoint|gallery|zoo|aquarium)$"]["name"];
     nwr${A(3000)}["historic"~"^(monument|castle|palace|memorial|ruins)$"]["name"]["wikidata"];
     nwr${A(3500)}["leisure"="park"]["name"]["wikidata"];
@@ -1071,21 +1099,34 @@ async function fetchPlaces(t){
   const r = await withTimeout(fetch('https://overpass-api.de/api/interpreter', {method:'POST', body:'data=' + encodeURIComponent(q), headers:{'Content-Type':'application/x-www-form-urlencoded'}}), 12000);
   if (!r.ok) throw new Error('overpass');
   const els = (await r.json()).elements || [];
-  const seen = new Set(), out = [];
+  const out = [];
   els.forEach(e => {
-    const g = e.tags || {}, name = g['name:de'] || g.name; if (!name || seen.has(name)) return; seen.add(name);
-    let cat = null;
+    const g = e.tags || {}, name = g['name:de'] || g.name; if (!name) return;
+    let cat = 'kultur';
     if (g.tourism === 'museum' || g.tourism === 'gallery') cat = 'museen';
     else if (g.tourism === 'viewpoint') cat = 'foto';
     else if (g.tourism === 'zoo' || g.tourism === 'aquarium') cat = 'familie';
     else if (g.leisure === 'park') cat = 'natur';
     else if (g.amenity === 'marketplace') cat = 'food';
-    else cat = 'kultur';
     const score = (g.wikidata ? 3 : 0) + (g.wikipedia ? 2 : 0) + (g.website ? 1 : 0) + (g.tourism === 'attraction' ? 1 : 0);
-    const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
-    out.push({name, cat, score, lat, lon, oh:g.opening_hours || null});
+    out.push({name, cat, score, lat:e.lat ?? e.center?.lat, lon:e.lon ?? e.center?.lon, oh:g.opening_hours || null});
   });
-  return out.sort((a,b) => b.score - a.score).slice(0, 60);
+  return out;
+}
+async function fetchPlaces(t){
+  if (t.dest?.lat == null) return [];
+  const [wd, os] = await Promise.allSettled([wikiPlaces(t).then(async x => x.length >= 12 ? x : [...x, ...await wikiPlaces(t, 'en').catch(() => [])]), osmPlaces(t)]);
+  const wiki = wd.status === 'fulfilled' ? wd.value : [], osm = os.status === 'fulfilled' ? os.value : [];
+  if (!wiki.length && !osm.length) throw new Error('places');
+  const key = s => s.toLowerCase().replace(/[^a-zäöüß0-9]/g, '');
+  const byKey = new Map();
+  wiki.forEach(p => { if (!byKey.has(key(p.name))) byKey.set(key(p.name), p); });
+  osm.forEach(p => {
+    const k = key(p.name), w = byKey.get(k);
+    if (w){ if (p.oh) w.oh = p.oh; if (p.cat !== 'kultur' && w.cat === 'kultur') w.cat = p.cat; w.score += 1; }
+    else if (!wiki.length || p.score >= 3) byKey.set(k, {...p, score:p.score - 1});
+  });
+  return [...byKey.values()].sort((a,b) => b.score - a.score).slice(0, 80);
 }
 let fx = null;
 async function loadFx(){
@@ -1322,7 +1363,7 @@ function viewPlan(t){
       </div>
     </div>`).join('') || '<div class="empty">Frei, nichts geplant.</div>'}</div>
   <button class="btn ghost" style="margin-top:14px" data-additem="${sel.date}">${I('plus','sm')}Eintrag hinzufügen</button>
-  <p class="xs muted" style="text-align:center;margin-top:16px">Tippe auf einen Eintrag zum Bearbeiten, Überspringen oder Verlängern. ${(t.places||[]).length ? 'Orte aus OpenStreetMap.' : ''}</p>`;
+  <p class="xs muted" style="text-align:center;margin-top:16px">Tippe auf einen Eintrag zum Bearbeiten, Überspringen oder Verlängern. ${(t.places||[]).length ? 'Orte aus Wikipedia und OpenStreetMap.' : ''}</p>`;
 }
 
 /* ---------- Packen ---------- */
@@ -1562,7 +1603,7 @@ function openSettings(){
   sheet('Einstellungen', `<div class="group">
     <button class="cell" id="s-exp"><div class="ic">${I('down','sm')}</div><div class="grow">Backup exportieren<div class="sub">Alle Reisen als Datei sichern</div></div></button>
     <label class="cell" style="cursor:pointer"><div class="ic">${I('up','sm')}</div><div class="grow">Backup importieren</div><input type="file" accept="application/json" id="s-imp" class="hide"></label></div>
-    <p class="small muted" style="margin-top:16px;line-height:1.6">Trip Assistant ${APP_VERSION}. Funktioniert ohne Konto und ohne KI. Deine Daten bleiben auf diesem Gerät. Freie Datenquellen: Open-Meteo (Wetter, Orte), OpenStreetMap (Sehenswürdigkeiten), EZB über Frankfurter (Wechselkurse). Vorlesen nutzt die Stimmen deines Geräts.</p>`,
+    <p class="small muted" style="margin-top:16px;line-height:1.6">Trip Assistant ${APP_VERSION}. Funktioniert ohne Konto und ohne KI. Deine Daten bleiben auf diesem Gerät. Freie Datenquellen: Open-Meteo (Wetter, Orte), Wikipedia und OpenStreetMap (Sehenswürdigkeiten), EZB über Frankfurter (Wechselkurse). Vorlesen nutzt die Stimmen deines Geräts.</p>`,
   bg => {
     $('#s-exp', bg).onclick = () => { const b = new Blob([JSON.stringify({v:2, trips}, null, 1)], {type:'application/json'}); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'trip-assistant-backup.json'; a.click(); };
     $('#s-imp', bg).onchange = async e => { try { const j = JSON.parse(await e.target.files[0].text()); (j.trips||[]).forEach(x => { if (!getTrip(x.id)) trips.push(migrate(x)); }); save(); bg.remove(); render(); toast('Import fertig'); } catch { toast('Datei konnte nicht gelesen werden'); } };
