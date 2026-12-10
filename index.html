@@ -969,10 +969,10 @@ function packList(t){
 
   // Schuhe
   const S = 'Schuhe';
-  A(S, 'Bequeme, eingelaufene Sneaker', '1 Paar', day1 ? 'Du läufst heute viel' : 'Am Reisetag tragen');
+  if (!(day1 && (cl?.rain || tday < 9))) A(S, 'Bequeme, eingelaufene Sneaker', '1 Paar', day1 ? 'Du läufst heute viel' : 'Am Reisetag tragen');
   if (!day1 && (cl?.rain || tday < 9)) A(S, 'Wasserfeste Schuhe oder Boots', '1 Paar', cl?.rain ? 'Regen angesagt' : 'kalt und nass');
   if (!day1 && tmax >= 24) A(S, 'Sandalen oder Flip-Flops', '1 Paar');
-  if (day1 && (cl?.rain || tday < 9)) A(S, 'Wasserfeste Schuhe statt Sneaker anziehen', '', cl?.rain ? 'Regen angesagt' : 'kalt und nass');
+  if (day1 && (cl?.rain || tday < 9)) A(S, 'Bequeme wasserfeste Schuhe anziehen', '', (cl?.rain ? 'Regen angesagt' : 'kalt und nass') + ', du läufst viel');
 
   // Reiseart
   if (t.type === 'business'){ const B = 'Business'; A(B, 'Anzug oder Blazer + Stoffhose', '1×'); A(B, 'Hemden oder Blusen (gebügelt)', `${Math.min(n, 5)}×`); A(B, 'Business-Schuhe + Gürtel', '1×'); A(B, 'Laptop + Ladegerät', ''); A(B, 'Unterlagen, Visitenkarten', ''); }
