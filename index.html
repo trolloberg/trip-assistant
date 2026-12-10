@@ -658,10 +658,14 @@ function parseTimes(s){
   }
   return out;
 }
-function fitsOpen(c, date, s, e){
+function fitsOpen(c, date, s, e, sunset){
   const r = openRanges(c.oh, date);
-  if (r == null) return true;
-  return r.some(([a, b]) => s >= a && e <= b);
+  if (r != null) return r.some(([a, b]) => s >= a && e <= b);
+  if (c.must || c.generic) return true;
+  // Ohne bekannte Öffnungszeiten: übliche Zeiten annehmen, draußen nur bei Tageslicht
+  const m = parseD(date).getMonth(), dark = sunset ?? ([16.5,17.5,18.5,20,20.5,21.5,21.5,20.5,19.5,18.5,17,16.25][m] * 60);
+  const lim = {museen:[10*60, 18*60], familie:[9*60+30, 18*60], shopping:[10*60, 20*60], natur:[7*60, dark + 30], foto:[7*60, dark + 30], kultur:[9*60, 18*60]}[c.cat];
+  return !lim || (s >= lim[0] && e <= lim[1]);
 }
 
 // Alle Kandidaten für die Reise (echte Orte zuerst, dann allgemeine Ideen)
@@ -724,7 +728,17 @@ function planDay(t, date, ws, we, ctx, locked = []){
     const limit = Math.min(we, nb ? nb[0] : we);
     const room = limit - cur;
     if (!lunch && lunchOk && cur >= 11*60+45 && room >= P.lunch){ meal('lunch'); lunch = true; continue; }
-    if (!dinner && dinnerOk && cur >= 18*60+30 && room >= P.dinner - 15){ meal('dinner'); dinner = true; continue; }
+    if (!dinner && dinnerOk && cur >= 18*60+30 && room >= P.dinner - 15){
+      meal('dinner'); dinner = true;
+      // Nach dem Abendessen: ein Abendprogramm, dann ist der Tag rund
+      const left = Math.min(we, nextBusy(cur)?.[0] ?? we) - c5(cur);
+      if (left >= 45){
+        const nl = t.interests.includes('nightlife') ? IDEAS.nightlife[ctx.dayIdx % 2 ? 0 : 1] : null;
+        const dur = Math.min(left, nl ? 120 : 60);
+        add(c5(cur), dur, nl ? nl.t : 'Abendspaziergang', nl ? nl.d : (pos?.name ? `Noch einmal Richtung ${pos.name}, abends beleuchtet.` : 'Die Stadt bei Nacht, ganz ohne Programm.'), {kind:'free', map:mapsQ((nl ? nl.q : 'promenade') + ' ' + city)});
+      }
+      break;
+    }
     // Bis wann muss die nächste Aktivität enden? (Mittag/Abendessen nicht überspringen)
     let hard = limit;
     if (!lunch && lunchOk && cur < 13*60) hard = Math.min(hard, Math.max(cur + 30, 12*60+45));
@@ -741,7 +755,7 @@ function planDay(t, date, ws, we, ctx, locked = []){
       const fit = Math.min(full, Math.floor((avail - (c5(cur + tr.min) - cur)) / 5) * 5);
       if (fit < min) continue;
       const s = c5(cur + tr.min);
-      if (c.oh && !fitsOpen(c, date, s, s + fit)) continue;
+      if (!fitsOpen(c, date, s, s + fit, toMin(wx?.sunset))) continue;
       let sc = c.score - tr.min * 0.25 - (dayCats[c.cat] || 0) * 2.5;
       if (rainy && OUTDOOR.has(c.cat)) sc -= 6;
       if (rainy && c.cat === 'museen') sc += 4;
@@ -1061,11 +1075,11 @@ async function fetchWeather(t){
 }
 // Echte Sehenswürdigkeiten: Wikipedia (schnell, mit Bekanntheit) + OpenStreetMap (Öffnungszeiten).
 // Beide frei und ohne Schlüssel. Fällt eine Quelle aus, reicht die andere.
-const WP_SKIP = /straße|strasse|allee|chaussee|\bweg\b|damm\b|bank|kreditinstitut|unternehmen|firma|konzern|verlag|zeitung|zeitschrift|sender|bahnhof|haltestelle|station|u-bahn|s-bahn|linie|bezirk|stadtteil|ortsteil|quartier in|stadt und|gemeinde|organisation|stiftung|verein|gesellschaft|schule|gymnasium|universität|hochschule|institut|krankenhaus|klinik|hotel|behörde|gericht|ministerium|botschaft|konsulat|partei|verwaltungs|büro|wohn|unternehmens|abgegangen|nicht erhalten|abgerissen|auflösung|orgel|kammer|haltepunkt|börse|fluss|river|person|street|road|avenue|company|bank|station|school|university|college|hospital|hotel|district|neighbourhood|borough|football|newspaper|agency|court|embassy|office/i;
+const WP_SKIP = /straße|strasse|allee|chaussee|\bweg\b|damm\b|bank|kreditinstitut|unternehmen|firma|konzern|verlag|zeitung|zeitschrift|sender|bahnhof|haltestelle|station|u-bahn|s-bahn|linie|bezirk|stadtteil|ortsteil|quartier in|stadt und|gemeinde|organisation|stiftung|verein|gesellschaft|schule|gymnasium|universität|hochschule|institut|krankenhaus|klinik|hotel|behörde|gericht|ministerium|botschaft|konsulat|partei|verwaltungs|büro|wohn|unternehmens|abgegangen|nicht erhalten|abgerissen|auflösung|ehemalig|zerstört|orgel|kammer|haltepunkt|börse|fluss|river|kanal|fleet|fließgewässer|schleuse|tunnel|bunker|gefängnis|feuerwache|bibliothek|büchersammlung|archiv|library|kino|cinema|hochhaus|bürohaus|bürokomplex|geschäftshaus|reederei|versicherung|teil von|teil der|einrichtung|forschung|akademie|club|parteitag|delikt|anstalt|skulptur|büste|person|street|road|avenue|company|bank|station|school|university|college|hospital|hotel|district|neighbourhood|borough|football|newspaper|agency|court|embassy|office/i;
 const WP_CAT = [
   ['familie', /\bzoo|tierpark|aquarium|freizeitpark|modelleisenbahn|erlebnis|theme park|amusement/i],
   ['museen', /museum|galerie|gallery|ausstellung|kunsthalle|kunstforum|planetarium/i],
-  ['natur', /park|garten|garden|grünanlage|\bsee\b|lake|ufer|promenade|strand|beach|wald|forest/i],
+  ['natur', /\bpark|park\b|parkanlage|garten|garden|grünanlage|\bsee\b|lake|ufer|promenade|strand|beach|wald|forest/i],
   ['foto', /aussicht|viewpoint|aussichtsturm|observation/i],
   ['food', /markthalle|wochenmarkt|fischmarkt|food market|\bmarket hall/i],
   ['shopping', /einkaufs|passage|warenhaus|kaufhaus|shopping|department store/i],
@@ -1084,7 +1098,8 @@ async function wikiPlaces(t, lang = 'de'){
     if (!d || WP_SKIP.test(d) || name === t.dest.name || !p.coordinates?.[0]) return;
     const c = WP_CAT.find(([, re]) => re.test(d)); if (!c) return;
     const generic = c[0] === 'kultur' && !/kirche|church|dom\b|kathedrale|cathedral|rathaus|town hall|schloss|palace|castle|wahrzeichen|landmark|konzerthaus|theater|theatre|oper\b|opera|speicher|hafen|turm|tower|kontorhaus|altstadt|old town|historisch|historic/i.test(d);
-    out.push({name, cat:c[0], score:Math.round(Math.log10(p.length || 1000) * 3 - 6) - (generic ? 2 : 0), lat:p.coordinates[0].lat, lon:p.coordinates[0].lon, oh:null, dur:placeDur(c[0], d), info:d});
+    const minor = /platz|square|brücke|bridge|brunnen|fountain|kontorhaus|denkmal|monument/i.test(d);
+    out.push({name, cat:c[0], score:Math.round((Math.log10(p.length || 1000) - 3.5) * 8) - (generic ? 4 : 0) - (minor ? 3 : 0), lat:p.coordinates[0].lat, lon:p.coordinates[0].lon, oh:null, dur:placeDur(c[0], d), info:d});
   });
   return out;
 }
