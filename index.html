@@ -144,7 +144,7 @@ svg.i.sm{width:18px;height:18px}
 .day.on .w{color:inherit;opacity:.7}
 .tl{position:relative;padding-left:0}
 .ev{display:flex;gap:12px;position:relative}
-.ev .t{width:46px;flex:none;text-align:right;font-weight:600;font-size:.9rem;padding-top:15px}
+.ev .t{width:52px;flex:none;text-align:right;font-weight:600;font-size:.9rem;padding-top:15px}
 .ev .rail{width:14px;flex:none;position:relative;display:flex;justify-content:center}
 .ev .rail::before{content:"";position:absolute;top:0;bottom:0;width:2px;background:var(--line)}
 .ev:first-child .rail::before{top:20px}
@@ -207,13 +207,13 @@ svg.i.sm{width:18px;height:18px}
 <script>
 'use strict';
 /* =========================================================
-   Trip Assistant – v0.2 (16.10.2026)
+   Trip Assistant – v0.4 (10.12.2026): Planer-Engine mit Zeitfenstern
    Komplett eigenständig, keine KI nötig. Daten bleiben lokal.
    Optionale freie Online-Daten: Open-Meteo (Orte, Wetter),
    OpenStreetMap/Overpass (echte Sehenswürdigkeiten),
    Frankfurter (EZB-Wechselkurse).
    ========================================================= */
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 const LS_KEY = 'ta.trips.v1';
 
 const COUNTRIES = {
@@ -569,8 +569,9 @@ function load(){
 function save(){ try { localStorage.setItem(LS_KEY, JSON.stringify(trips)); } catch(e){ toast('Speichern fehlgeschlagen'); } }
 const getTrip = id => trips.find(t => t.id === id);
 function migrate(t){
-  if (t.v === 2) return t;
-  const n = {...blankTrip(), ...t, v:2};
+  if (t.v === 3) return t;
+  if (t.v === 2) return {...t, v:3, pace:t.pace || 'normal', must:t.must || []};
+  const n = {...blankTrip(), ...t, v:3};
   const oldDone = new Set([...(t.checks?.prep||[]), ...(t.checks?.pack||[])].filter(x=>x.done).map(x=>x.t));
   n.prepDone = {}; prepList(n).forEach(x => { if (oldDone.has(x.t)) n.prepDone[x.key] = true; });
   n.todos = (t.checks?.custom || []).map(x => ({id:x.id||uid(), t:x.t, done:!!x.done}));
@@ -590,86 +591,258 @@ function go(view, extra = {}){ Object.assign(state, {view}, extra); render(true)
 const tripDays = t => { const n = Math.max(0, daysBetween(t.start, t.end)); return Array.from({length:n+1}, (_,i) => addDays(t.start, i)); };
 const cinfo = t => COUNTRIES[t.dest?.cc] || null;
 
+/* ---------- Planer-Engine v0.4 ----------
+   Füllt das echte Zeitfenster jedes Tages: Dauer je Aktivität, Laufwege nach Nähe,
+   Öffnungszeiten (soweit aus OpenStreetMap bekannt), Mittag/Abendessen im passenden Fenster,
+   Tempo (ruhig/normal/straff), Must-sees, Wetter. Ohne KI, ohne Schlüssel. */
+const PACE = {
+  ruhig:  {label:'Entspannt', start:10*60,    end:21*60+30, mult:1.25, buf:20, lunch:75, dinner:105},
+  normal: {label:'Normal',    start:9*60+30,  end:22*60,    mult:1,    buf:10, lunch:60, dinner:90},
+  straff: {label:'Straff',    start:8*60+30,  end:22*60+30, mult:0.8,  buf:5,  lunch:45, dinner:75}
+};
+const PACES = Object.entries(PACE).map(([k,v]) => [k, v.label]);
+// Wege am Zielort: Anreise-Ende → Stadt, Stadt → Rückreise
+const ARRIVE_LEAD = {flug:60, zug:10, bus:10, auto:20};
+const RETURN_LEAD = {flug:150, zug:30, bus:30, auto:20};
+const CAT_DUR = {kultur:60, museen:120, foto:30, natur:60, food:60, familie:180, shopping:90, sport:90, nightlife:120, wellness:150};
+const OUTDOOR = new Set(['foto','natur','sport']);
+const GENERIC_DUR = t => /Altstadt|Walking Tour|Viertel/.test(t) ? 120 : /Museum/.test(t) ? 120 : /Zoo|Therme|Spa|Ausflug|Wanderung|Skifahren|Strand/.test(t) ? 180 : /Aussicht|Fotogene/.test(t) ? 45 : 90;
+const nightsOf = t => Math.max(0, daysBetween(t.start, t.end));
+const isDayTrip = t => nightsOf(t) === 0;
+const paceOf = t => PACE[t.pace] || PACE.normal;
+
+// Luftlinie in km
+function distKm(a, b){
+  if (a?.lat == null || b?.lat == null) return null;
+  const r = Math.PI/180, dLat = (b.lat-a.lat)*r, dLon = (b.lon-a.lon)*r;
+  const h = Math.sin(dLat/2)**2 + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dLon/2)**2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+// Wegzeit: bis 2 km zu Fuß (Umweg 1,3 × bei 4,5 km/h), sonst ÖPNV grob
+function travelOf(a, b){
+  const km = distKm(a, b);
+  if (km == null) return {min:15, how:''};
+  if (km < 0.15) return {min:0, how:''};
+  if (km <= 2) { const m = Math.max(3, Math.round(km*1.3/4.5*60)); return {min:m, how:`${m} min zu Fuß`}; }
+  const m = Math.round(km/18*60 + 10); return {min:m, how:`ca. ${m} min mit Bus/Bahn`};
+}
+
+// Einfacher Leser für OSM opening_hours (häufigste Muster). Unklar → null (= nicht prüfbar)
+const OH_DAYS = ['Su','Mo','Tu','We','Th','Fr','Sa'];
+function openRanges(oh, date){
+  if (!oh) return null;
+  if (/24\/7/.test(oh)) return [[0, 24*60]];
+  const wd = parseD(date).getDay();
+  let res = null;
+  for (const raw of oh.split(';')){
+    const part = raw.trim(); if (!part) continue;
+    const m = part.match(/^((?:(?:Mo|Tu|We|Th|Fr|Sa|Su)(?:-(?:Mo|Tu|We|Th|Fr|Sa|Su))?,?)+)\s+(.+)$/);
+    if (!m) { if (/^\d/.test(part)) { res = parseTimes(part); continue; } return null; }
+    const days = new Set();
+    m[1].split(',').filter(Boolean).forEach(seg => {
+      const [a, b] = seg.split('-'), ia = OH_DAYS.indexOf(a), ib = b ? OH_DAYS.indexOf(b) : ia;
+      if (ia < 0 || ib < 0) return;
+      for (let i = ia; ; i = (i+1)%7){ days.add(i); if (i === ib) break; }
+    });
+    if (days.has(wd)) res = /off|closed/.test(m[2]) ? [] : parseTimes(m[2]);
+  }
+  return res;
+}
+function parseTimes(s){
+  const out = [];
+  for (const x of s.split(',')){
+    const m = x.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    let e = +m[3]*60 + +m[4]; const a = +m[1]*60 + +m[2]; if (e <= a) e += 24*60;
+    out.push([a, e]);
+  }
+  return out;
+}
+function fitsOpen(c, date, s, e){
+  const r = openRanges(c.oh, date);
+  if (r == null) return true;
+  return r.some(([a, b]) => s >= a && e <= b);
+}
+
+// Alle Kandidaten für die Reise (echte Orte zuerst, dann allgemeine Ideen)
+function candidates(t){
+  const city = t.dest?.name || '', interests = t.interests.length ? t.interests : ['kultur','food','foto'];
+  const list = [];
+  const lc = x => x.toLowerCase();
+  const mustPlace = m => (t.places||[]).find(p => lc(p.name).includes(lc(m)) || lc(m).includes(lc(p.name)));
+  const taken = new Set();
+  (t.must||[]).forEach((m, i) => { const p = mustPlace(m); if (p) taken.add(p.name);
+    list.push({t:p ? p.name : m, d:'Dein Must-see.', cat:p ? p.cat : 'must', dur:p ? Math.max(60, CAT_DUR[p.cat] || 60) : 90, score:100-i, lat:p?.lat, lon:p?.lon, oh:p?.oh, map:mapsQ((p ? p.name : m) + (city?', '+city:'')), must:true, real:!!p}); });
+  (t.places||[]).forEach(p => {
+    if (p.cat === 'food' || taken.has(p.name)) return; // Märkte werden als Mittagsziel genutzt
+    const want = interests.includes(p.cat) || (p.cat === 'kultur') || (p.cat === 'familie' && t.type === 'familie');
+    list.push({t:p.name, d:PLACE_DESC[p.cat] || '', cat:p.cat, dur:CAT_DUR[p.cat] || 60, score:(p.score||0) + (interests.includes(p.cat) ? 6 : want ? 1 : -4),
+      lat:p.lat, lon:p.lon, oh:p.oh, map:mapsQ(p.name + (city?', '+city:'')), real:true});
+  });
+  const generic = [...(TYPE_IDEAS[t.type]||[]).map(x => ({...x, cat:t.type})), ...interests.filter(k => k !== 'food').flatMap(k => (IDEAS[k]||[]).map(x => ({...x, cat:k})))];
+  generic.forEach((x, i) => list.push({t:x.t, d:x.d, cat:x.cat, dur:GENERIC_DUR(x.t), score:(t.places||[]).length ? -2 - i*0.1 : 5 - i*0.1, map:mapsQ(x.q + ' ' + city), generic:true, night:x.cat === 'nightlife'}));
+  return list;
+}
+
+// Plant einen Tag im Fenster [ws, we]. locked = feste Einträge (Termine, Reise, Erledigtes)
+function planDay(t, date, ws, we, ctx, locked = []){
+  const P = paceOf(t), items = [], city = t.dest?.name || '';
+  const wx = t.weather?.days?.find(d => d.date === date);
+  const rainy = wx && wx.rain >= 60;
+  const busy = locked.filter(x => x.s != null).map(x => [x.s, x.e ?? x.s]).sort((a,b) => a[0]-b[0]);
+  const nextBusy = m => busy.find(([a, b]) => b > m);
+  let cur = ws, pos = ctx.pos;
+  let lunch = ctx.lunchDone || false, dinner = false;
+  const lunchOk = we - ws >= 180 && we > 12*60 && ws < 14*60;
+  const dinnerOk = we >= 20*60;
+  const add = (s, dur, title, desc, extra = {}) => { items.push({id:uid(), time:toT(s), end:toT(s+dur), dur, title, desc, done:false, ...extra}); };
+  const meal = (kind) => {
+    const dur = kind === 'lunch' ? P.lunch : P.dinner;
+    let spot = null;
+    if (kind === 'lunch'){
+      spot = (t.places||[]).filter(p => p.cat === 'food' && !ctx.used.has(p.name) && p.lat != null)
+        .map(p => ({p, tr:travelOf(pos, p)})).filter(x => x.tr.min <= 15).sort((a,b) => a.tr.min - b.tr.min)[0];
+    }
+    if (spot){
+      ctx.used.add(spot.p.name);
+      add(c5(cur + spot.tr.min), dur, 'Mittag: ' + spot.p.name, 'Markt mit lokalen Spezialitäten.', {kind:'meal', map:mapsQ(spot.p.name + (city?', '+city:'')), real:true, walk:spot.tr.how});
+      cur = c5(cur + spot.tr.min) + dur + P.buf; pos = spot.p;
+    } else {
+      const b = kind === 'lunch' ? (ctx.dayIdx % 2 ? IDEAS.food[2] : IDEAS.food[0]) : IDEAS.food[1];
+      const near = pos?.name ? ' in der Nähe von ' + pos.name : '';
+      add(cur, dur, b.t, b.d + (near ? ' Am einfachsten' + near + '.' : ''), {kind:'meal', map:mapsQ((kind === 'lunch' ? 'restaurant' : b.q) + ' ' + (pos?.name ? pos.name + ' ' : '') + city)});
+      cur += dur + P.buf;
+    }
+  };
+  let guard = 0;
+  const c5 = m => Math.ceil(m/5)*5;
+  while (cur < we - 25 && guard++ < 40){
+    cur = c5(cur);
+    const nb = nextBusy(cur);
+    if (nb && cur >= nb[0]){ cur = nb[1] + P.buf; continue; }
+    const limit = Math.min(we, nb ? nb[0] : we);
+    const room = limit - cur;
+    if (!lunch && lunchOk && cur >= 11*60+45 && room >= P.lunch){ meal('lunch'); lunch = true; continue; }
+    if (!dinner && dinnerOk && cur >= 18*60+30 && room >= P.dinner - 15){ meal('dinner'); dinner = true; continue; }
+    // Bis wann muss die nächste Aktivität enden? (Mittag/Abendessen nicht überspringen)
+    let hard = limit;
+    if (!lunch && lunchOk && cur < 13*60) hard = Math.min(hard, Math.max(cur + 30, 12*60+45));
+    if (!dinner && dinnerOk && cur < 19*60+30) hard = Math.min(hard, Math.max(cur + 30, 19*60+30));
+    const avail = hard - cur;
+    if (avail < 25){ if (hard < limit) cur = hard; else if (nb) cur = nb[1] + P.buf; else break; continue; }
+    let best = null;
+    for (const c of ctx.pool){
+      if (ctx.used.has(c.t)) continue;
+      if (c.night && cur < 19*60) continue;
+      const tr = travelOf(pos, c);
+      const full = Math.round(c.dur * P.mult);
+      const min = Math.max(25, Math.round(full * 0.6));
+      const fit = Math.min(full, avail - (c5(cur + tr.min) - cur));
+      if (fit < min) continue;
+      const s = c5(cur + tr.min);
+      if (c.oh && !fitsOpen(c, date, s, s + fit)) continue;
+      let sc = c.score - tr.min * 0.25;
+      if (rainy && OUTDOOR.has(c.cat)) sc -= 6;
+      if (rainy && c.cat === 'museen') sc += 4;
+      if (c.cat === 'foto' && wx?.sunset){ const ss = toMin(wx.sunset); if (ss && Math.abs(s - (ss - 45)) < 60) sc += 8; }
+      if (!best || sc > best.sc) best = {c, tr, fit, sc, s};
+    }
+    if (!best){
+      // Nichts passt mehr: Lücke sinnvoll füllen statt leer lassen
+      const gap = Math.min(avail, 120);
+      if (gap >= 30) add(cur, gap, 'Freie Zeit: bummeln oder Café', pos?.name ? `Rund um ${pos.name} treiben lassen.` : 'Durch die Innenstadt treiben lassen.', {kind:'free', map:mapsQ('cafe ' + (pos?.name ? pos.name + ' ' : '') + city)});
+      cur += gap + P.buf;
+      continue;
+    }
+    ctx.used.add(best.c.t);
+    const desc = best.c.d + (best.fit < Math.round(best.c.dur * P.mult) ? ' Gekürzt, damit der Plan aufgeht.' : '');
+    add(best.s, best.fit, best.c.t, desc, {map:best.c.map, real:!!best.c.real, must:!!best.c.must, walk:best.tr.how, kind:'act'});
+    cur = best.s + best.fit + P.buf;
+    if (best.c.lat != null) pos = {lat:best.c.lat, lon:best.c.lon, name:best.c.t};
+  }
+  ctx.pos = pos;
+  return items;
+}
+
 function generatePlan(t){
-  const days = tripDays(t), city = t.dest?.name || '';
-  const interests = t.interests.length ? t.interests : ['kultur','food','foto'];
-  const used = new Set();
-  const realPlace = cat => {
-    const p = (t.places||[]).find(x => x.cat === cat && !used.has(x.name));
-    if (!p) return null; used.add(p.name);
-    return {t:p.name, d:PLACE_DESC[cat] || '', map:mapsQ(p.name + (city?', '+city:'')), real:true};
-  };
-  const pool = [...(TYPE_IDEAS[t.type]||[]).map(x => ({...x, cat:t.type})), ...interests.flatMap(k => (IDEAS[k]||[]).map(x => ({...x, cat:k})))];
-  let pi = 0;
-  const nextIdea = () => {
-    if (!pool.length) return null;
-    const base = pool[(pi++) % pool.length];
-    const real = PLACE_DESC[base.cat] && base.cat !== 'food' ? realPlace(base.cat) : null;
-    return real || {...base, map: mapsQ(base.q + ' ' + city)};
-  };
+  const days = tripDays(t), city = t.dest?.name || '', P = paceOf(t), day1 = isDayTrip(t);
+  const ctx = {used:new Set(), pool:candidates(t), pos:t.dest?.lat != null ? {lat:t.dest.lat, lon:t.dest.lon} : null};
   const stay = t.stay?.addr || t.stay?.name || '';
+  const dep = toMin(t.depTime), arr = toMin(t.arrTime), back = toMin(t.retTime);
   const out = [];
   days.forEach((date, idx) => {
-    const items = [];
-    const add = (time, title, desc = '', extra = {}) => items.push({id:uid(), time, title, desc, done:false, ...extra});
     const first = idx === 0, last = idx === days.length - 1;
-    let dayStart = 9*60, dayEnd = 22*60;
-    const fixed = (t.fixed||[]).filter(f => f.date === date);
-    const dep = toMin(t.depTime), arr = toMin(t.arrTime), back = toMin(t.retTime);
+    const pre = [], fixedItems = [];
+    const lock = (time, title, desc = '', extra = {}, s = null, e = null) => { const it = {id:uid(), time, title, desc, done:false, ...extra}; fixedItems.push(it); if (s != null) pre.push({s, e: e ?? s}); return it; };
+    let ws = P.start, we = P.end, note = '';
     if (first){
       if (t.mode === 'flug'){
-        if (dep != null){ add(toT(dep-150), 'Los zum Flughafen', 'Rund 2 Stunden vor Abflug dort sein: Gepäckabgabe und Sicherheitskontrolle.', {kind:'reise'}); add(toT(dep), 'Abflug'+(t.outbound?' · '+t.outbound:''), 'Bordkarte im Wallet, Ausweis griffbereit.', {fixed:true}); }
-        if (arr != null) add(toT(arr), 'Landung'+(city?' in '+city:''), 'Ortszeit. Mobile Daten oder eSIM einschalten, dann Transfer in die Stadt.', {fixed:true});
+        if (dep != null){ lock(toT(dep-150), 'Los zum Flughafen', 'Rund 2 Stunden vor Abflug dort sein: Gepäckabgabe und Sicherheitskontrolle.', {kind:'reise'}); lock(toT(dep), 'Abflug'+(t.outbound?' · '+t.outbound:''), 'Bordkarte im Wallet, Ausweis griffbereit.', {fixed:true}); }
+        if (arr != null) lock(toT(arr), 'Landung'+(city?' in '+city:''), 'Ortszeit. Mobile Daten oder eSIM einschalten, dann Transfer in die Stadt (ca. 1 Std.).', {fixed:true});
       } else if (t.mode === 'zug' || t.mode === 'bus'){
-        if (dep != null){ add(toT(dep-30), t.mode==='zug' ? 'Zum Bahnhof' : 'Zum Busbahnhof', 'Gleis bzw. Steig kurz vorher in der App prüfen.', {kind:'reise'}); add(toT(dep), 'Abfahrt'+(t.outbound?' · '+t.outbound:''), '', {fixed:true}); }
-        if (arr != null) add(toT(arr), 'Ankunft'+(city?' in '+city:''), '', {fixed:true});
+        if (dep != null){ lock(toT(dep-30), t.mode==='zug' ? 'Zum Bahnhof' : 'Zum Busbahnhof', 'Gleis bzw. Steig kurz vorher in der App prüfen.', {kind:'reise'}); lock(toT(dep), 'Abfahrt'+(t.outbound?' · '+t.outbound:''), '', {fixed:true}); }
+        if (arr != null) lock(toT(arr), 'Ankunft'+(city?' in '+city:''), '', {fixed:true});
       } else if (t.mode === 'auto'){
-        if (dep != null) add(toT(dep), 'Abfahrt mit dem Auto', 'Tanken, Vignette oder Maut prüfen, Route offline speichern.', {fixed:true});
-        if (arr != null) add(toT(arr), 'Ankunft und Parkplatz', '', {fixed:true});
+        if (dep != null) lock(toT(dep), 'Abfahrt mit dem Auto', 'Tanken, Vignette oder Maut prüfen, Route offline speichern.', {fixed:true});
+        if (arr != null) lock(toT(arr), 'Ankunft und Parkplatz', 'Parkhaus am Rand der Innenstadt ist meist günstiger.', {fixed:true});
       }
-      const a = arr != null ? arr : (dep != null ? dep + 180 : 12*60);
-      if (stay) add(toT(a + (t.mode==='flug' ? 75 : 40)), 'Unterkunft: Check-in oder Gepäck abgeben', stay, {map:mapsDir(stay)});
-      dayStart = a + (t.mode==='flug' ? 135 : 90);
+      const a = arr != null ? arr : (dep != null ? dep + 120 : null);
+      if (a == null){ ws = day1 ? 10*60 : 13*60; note = day1 ? 'Ohne Ankunftszeit geplant ab 10:00. Trag deine Zeiten ein, dann passt der Plan genau.' : ''; }
+      else ws = a + (ARRIVE_LEAD[t.mode] ?? 15);
+      if (stay && !day1){ lock(toT(ws), 'Unterkunft: Check-in oder Gepäck abgeben', stay, {map:mapsDir(stay)}); ws += 40; }
+      ws = Math.max(ws, day1 ? 7*60 : 0);
     }
-    if (last && days.length > 1){
-      if (stay) add('10:30', 'Check-out', 'Gepäck bei Bedarf an der Rezeption lassen.');
+    if (last){
+      if (!day1 && stay){ lock('10:30', 'Check-out', 'Gepäck bei Bedarf an der Rezeption lassen.', {}, 10*60+15, 10*60+45); }
       if (back != null){
-        const lead = t.mode === 'flug' ? 180 : t.mode === 'auto' ? 15 : 45;
-        add(toT(back-lead), t.mode==='flug' ? 'Los zum Flughafen' : t.mode==='auto' ? 'Gepäck ins Auto' : 'Zum Bahnhof', t.mode==='flug' ? 'Transferzeit plus 2 Stunden Puffer am Flughafen.' : '');
-        add(toT(back), 'Rückreise'+(t.inbound?' · '+t.inbound:''), '', {fixed:true});
-        dayEnd = back - lead - 30;
-      } else dayEnd = 16*60;
-    } else if (first && days.length === 1 && back != null){
-      add(toT(back - (t.mode==='flug'?180:45)), 'Rückweg starten'); add(toT(back), 'Rückreise'+(t.inbound?' · '+t.inbound:''), '', {fixed:true}); dayEnd = back - 210;
+        const lead = RETURN_LEAD[t.mode] ?? 30;
+        lock(toT(back - lead), t.mode==='flug' ? 'Los zum Flughafen' : t.mode==='auto' ? 'Zurück zum Auto' : t.mode==='zug' ? 'Zurück zum Bahnhof' : 'Zurück zum Busbahnhof', t.mode==='flug' ? 'Transfer plus 2 Stunden Puffer am Flughafen.' : 'Mit kleinem Puffer, damit du entspannt ankommst.', {kind:'reise'});
+        lock(toT(back), 'Rückreise'+(t.inbound?' · '+t.inbound:''), '', {fixed:true});
+        we = back - lead - 5;
+      } else if (!day1) we = 16*60;
+      else { we = 18*60; note = note || 'Ohne Rückreisezeit geplant bis 18:00.'; }
     }
-    const busy = [];
-    fixed.forEach(f => {
+    (t.fixed||[]).filter(f => f.date === date).forEach(f => {
       const m = toMin(f.time);
-      if (m != null){ add(toT(m-60), 'Aufbruch: '+f.title, f.place ? 'Anfahrt mit 15 Minuten Puffer.' : '', {map: f.place ? mapsDir(f.place) : null}); busy.push([m-60, m + (f.dur ? +f.dur*60 : 180)]); }
-      add(f.time || '', f.title, f.place || '', {fixed:true, map: f.place ? mapsQ(f.place) : null});
+      if (m != null){
+        const end = m + (f.dur ? +f.dur*60 : 180);
+        lock(toT(m-45), 'Aufbruch: '+f.title, f.place ? 'Anfahrt mit Puffer.' : '', {kind:'reise', map: f.place ? mapsDir(f.place) : null}, m-45, end);
+        lock(f.time, f.title, f.place || '', {fixed:true, end:toT(end), map: f.place ? mapsQ(f.place) : null});
+      } else lock('', f.title, f.place || '', {fixed:true, map: f.place ? mapsQ(f.place) : null});
     });
-    const free = (s, e) => s >= dayStart && e <= dayEnd && !busy.some(([a,b]) => s < b && e > a);
-    const slots = t.type === 'business'
-      ? [[19*60, 21*60, 'abend']]
-      : [[10*60, 12*60, 'vorm'], [12*60+30, 13*60+30, 'mittag'], [14*60, 17*60, 'nachm'], [17*60+30, 19*60, 'golden'], [19*60+30, 21*60+30, 'abend']];
-    slots.forEach(([s, e, kind]) => {
-      if (!free(s, e)) return;
-      let idea;
-      const city2 = ' ' + city;
-      if (kind === 'mittag'){ const b = idx % 2 ? IDEAS.food[2] : IDEAS.food[0]; idea = (idx % 2 === 0 && realPlace('food')) || {...b, map:mapsQ(b.q+city2)}; }
-      else if (kind === 'abend'){ const b = (t.interests.includes('nightlife') && idx % 2) ? IDEAS.nightlife[1] : IDEAS.food[1]; idea = {...b, map:mapsQ(b.q+city2)}; }
-      else if (kind === 'golden'){ if (t.interests.includes('foto')) idea = realPlace('foto') || {...IDEAS.foto[0], map:mapsQ('viewpoint'+city2)}; else if (t.interests.includes('nightlife')) idea = {...IDEAS.nightlife[0], map:mapsQ('rooftop bar'+city2)}; }
-      else idea = nextIdea();
-      if (!idea) return;
-      add(toT(s), idea.t, idea.d, {map: idea.map, real: !!idea.real});
-    });
-    items.sort((a,b) => (toMin(a.time) ?? 9999) - (toMin(b.time) ?? 9999));
-    let title = first ? 'Anreise' : (last && days.length>1) ? 'Abreise' : `Tag ${idx+1}`;
-    if (fixed.length) title += ' · ' + fixed.map(f=>f.title).join(', ');
-    out.push({date, title, items});
+    ctx.dayIdx = idx; ctx.lunchDone = false;
+    if (!first) ctx.pos = t.stay?.lat != null ? t.stay : (t.dest?.lat != null ? {lat:t.dest.lat, lon:t.dest.lon} : null);
+    const free = t.type === 'business' ? [] : planDay(t, date, ws, we, ctx, pre);
+    const items = [...fixedItems, ...free].sort((a,b) => (toMin(a.time) ?? 9999) - (toMin(b.time) ?? 9999));
+    let title = day1 ? 'Tagestrip' : first ? 'Anreise' : last ? 'Abreise' : `Tag ${idx+1}`;
+    if ((t.fixed||[]).some(f => f.date === date)) title += ' · ' + t.fixed.filter(f => f.date === date).map(f=>f.title).join(', ');
+    out.push({date, title, items, win:[ws, we], note});
   });
-  return {days: out, created: Date.now()};
+  return {days: out, created: Date.now(), engine:4};
 }
+
+// Unterwegs neu planen: ab jetzt (oder ab einer Zeit) den Rest des Tages neu füllen.
+// Erledigtes, Feste Termine, Reise-Einträge und eigene Einträge bleiben stehen.
+function replanDay(t, date, fromMin, opts = {}){
+  const day = t.plan.days.find(d => d.date === date); if (!day) return;
+  const P = paceOf(t);
+  const keep = day.items.filter(i => i.done || i.fixed || i.kind === 'reise' || i.own || (toMin(i.time) ?? 0) < fromMin || i.id === opts.keepId);
+  const dropped = day.items.filter(i => !keep.includes(i));
+  const ctx = {used:new Set(), pool:candidates(t), pos:null, dayIdx:t.plan.days.indexOf(day)};
+  t.plan.days.forEach(d => d.items.forEach(i => { if (!dropped.includes(i)) ctx.used.add(i.title.replace(/^Mittag: /, '')); }));
+  (opts.skip || []).forEach(n => ctx.used.add(n));
+  (t.skipped || []).forEach(n => ctx.used.add(n));
+  const before = keep.filter(i => (toMin(i.end || i.time) ?? 0) <= fromMin + 5 && i.kind !== 'reise' && !i.fixed).pop();
+  const named = before && ctx.pool.find(c => c.t === before.title && c.lat != null);
+  ctx.pos = named ? {lat:named.lat, lon:named.lon, name:named.t} : (t.dest?.lat != null ? {lat:t.dest.lat, lon:t.dest.lon} : null);
+  ctx.lunchDone = keep.some(i => i.kind === 'meal' && (toMin(i.time) ?? 0) < 15*60);
+  const locked = keep.map(i => { const a = toMin(i.time); return a == null ? null : {s:a, e:toMin(i.end) ?? a}; }).filter(Boolean);
+  const [ws0, we] = day.win || [P.start, P.end];
+  const ws = Math.max(ws0, fromMin);
+  const fresh = planDay(t, date, ws, we, ctx, locked.filter(x => x.e > ws));
+  day.items = [...keep, ...fresh].sort((a,b) => (toMin(a.time) ?? 9999) - (toMin(b.time) ?? 9999));
+}
+const nowMin = () => { const d = new Date(); return d.getHours()*60 + d.getMinutes(); };
 
 function generateTips(t){
   const c = cinfo(t), tips = [];
@@ -710,7 +883,7 @@ function climateOf(t){
 const band = v => v < 0 ? 'frost' : v < 8 ? 'kalt' : v < 15 ? 'kuehl' : v < 21 ? 'mild' : v < 27 ? 'warm' : 'heiss';
 
 function packList(t){
-  const n = tripDays(t).length, nights = Math.max(0, n-1), cl = climateOf(t), c = cinfo(t);
+  const n = tripDays(t).length, nights = Math.max(0, n-1), day1 = nights === 0, cl = climateOf(t), c = cinfo(t);
   const L = [];
   const A = (cat, name, qty = '', note = '') => L.push({key: cat + ':' + slug(name), cat, t:name, qty, note});
   const tmax = cl ? cl.tmax : 18, tmin = cl ? cl.tmin : 8, tday = cl ? (cl.tdayMin ?? cl.tmax) : 16;
@@ -728,10 +901,20 @@ function packList(t){
 
   // Kleidung nach Temperatur
   const K = 'Kleidung';
-  A(K, 'Unterhosen', `${n+1}×`);
-  if (bandDay === 'warm' || bandDay === 'heiss') A(K, 'Sneakersocken', `${n+1}×`);
-  else if (bandNight === 'frost' || bandNight === 'kalt') A(K, 'Warme Socken (Wolle/Merino)', `${n+1}×`, 'dicker als im Alltag');
-  else A(K, 'Socken', `${n+1}×`);
+  // Tagestrip: keine Wechselkleidung, nur was du am Körper trägst plus Wetterschutz
+  if (day1){
+    const D = 'Tagestrip';
+    A(D, 'Tagesrucksack oder kleine Tasche', '1×');
+    A(D, 'Wasserflasche', '1×'); A(D, 'Snack für die Fahrt', '');
+    if (bandNight === 'frost' || bandNight === 'kalt') A(K, 'Warme Socken (Wolle/Merino) anziehen', '', 'du bist den ganzen Tag draußen');
+    if (tday < 14) A(K, 'Pullover oder Fleece als zweite Schicht', '1×');
+    else if (tmin < 16) A(K, 'Hoodie oder dünner Pulli für später', '1×');
+  }
+  if (!day1){
+  A(K, 'Unterhosen', `${nights+1}×`);
+  if (bandDay === 'warm' || bandDay === 'heiss') A(K, 'Sneakersocken', `${nights+1}×`);
+  else if (bandNight === 'frost' || bandNight === 'kalt') A(K, 'Warme Socken (Wolle/Merino)', `${nights+1}×`, 'dicker als im Alltag');
+  else A(K, 'Socken', `${nights+1}×`);
   if (tday >= 24){
     A(K, 'Kurzarm-T-Shirts (atmungsaktiv, Baumwolle oder Leinen)', `${k}×`, `für ${Math.round(tday)}–${Math.round(tmax)} °C tagsüber`);
     A(K, 'Shorts oder leichte Leinenhose', `${Math.max(2, Math.ceil(k/2))}×`);
@@ -754,6 +937,7 @@ function packList(t){
   // Mittelschicht
   if (tmin < 18 && tday < 24) A(K, 'Hoodie oder Sweatshirt', '1×', `für Abende um ${Math.round(tmin)} °C`);
   if (tday < 14) A(K, tday < 6 ? 'Dicker Strick- oder Wollpullover' : 'Strickpullover oder Fleecejacke', tday < 6 ? '2×' : '1×', 'zweite Schicht über dem Shirt');
+  }
   // Jacke
   if (tday >= 24 && tmin >= 17) A(K, 'Keine Jacke nötig, höchstens ein dünnes Overshirt');
   else if (tday >= 17) A(K, 'Leichte Übergangsjacke (Jeansjacke, Bomber oder Windbreaker)', '1×', `für Abende ab ${Math.round(tmin)} °C`);
@@ -764,15 +948,16 @@ function packList(t){
   if (tmin < 10) A(K, 'Mütze (Beanie)', '1×');
   if (tmin < 5) A(K, 'Handschuhe + Schal', '1×');
   if (tmax >= 22) A(K, 'Sonnenbrille + Kappe oder Hut', '1×');
-  A(K, 'Schlafsachen', '1×');
-  if (t.interests.includes('nightlife') || t.budget === 'high') A(K, 'Ausgeh-Outfit (Hemd oder schickes Top, saubere Schuhe)', '1×');
+  if (!day1) A(K, 'Schlafsachen', '1×');
+  if (!day1 && (t.interests.includes('nightlife') || t.budget === 'high')) A(K, 'Ausgeh-Outfit (Hemd oder schickes Top, saubere Schuhe)', '1×');
   if (n > 7) A(K, 'Kleidung für maximal 7 Tage, dann waschen', '', 'Waschmittel-Blätter oder Waschsalon');
 
   // Schuhe
   const S = 'Schuhe';
-  A(S, 'Bequeme, eingelaufene Sneaker', '1 Paar', 'Am Reisetag tragen');
-  if (cl?.rain || tday < 9) A(S, 'Wasserfeste Schuhe oder Boots', '1 Paar', cl?.rain ? 'Regen angesagt' : 'kalt und nass');
-  if (tmax >= 24) A(S, 'Sandalen oder Flip-Flops', '1 Paar');
+  A(S, 'Bequeme, eingelaufene Sneaker', '1 Paar', day1 ? 'Du läufst heute viel' : 'Am Reisetag tragen');
+  if (!day1 && (cl?.rain || tday < 9)) A(S, 'Wasserfeste Schuhe oder Boots', '1 Paar', cl?.rain ? 'Regen angesagt' : 'kalt und nass');
+  if (!day1 && tmax >= 24) A(S, 'Sandalen oder Flip-Flops', '1 Paar');
+  if (day1 && (cl?.rain || tday < 9)) A(S, 'Wasserfeste Schuhe statt Sneaker anziehen', '', cl?.rain ? 'Regen angesagt' : 'kalt und nass');
 
   // Reiseart
   if (t.type === 'business'){ const B = 'Business'; A(B, 'Anzug oder Blazer + Stoffhose', '1×'); A(B, 'Hemden oder Blusen (gebügelt)', `${Math.min(n, 5)}×`); A(B, 'Business-Schuhe + Gürtel', '1×'); A(B, 'Laptop + Ladegerät', ''); A(B, 'Unterlagen, Visitenkarten', ''); }
@@ -784,7 +969,8 @@ function packList(t){
 
   // Hygiene
   const H = 'Hygiene';
-  A(H, 'Zahnbürste + Zahnpasta'); A(H, 'Deo'); A(H, 'Duschgel + Shampoo (Reisegröße)', '', t.carryOn ? 'max. 100 ml pro Flasche' : ''); A(H, 'Haarbürste oder Kamm'); A(H, 'Rasierer');
+  if (day1) A(H, 'Taschentücher + Desinfektionstücher');
+  else { A(H, 'Zahnbürste + Zahnpasta'); A(H, 'Deo'); A(H, 'Duschgel + Shampoo (Reisegröße)', '', t.carryOn ? 'max. 100 ml pro Flasche' : ''); A(H, 'Haarbürste oder Kamm'); A(H, 'Rasierer'); }
   if (tmin < 8) A(H, 'Lippenpflege + Handcreme', '', 'kalte Luft trocknet aus');
   if (tmax >= 20 || t.type === 'strand' || t.type === 'ski') A(H, 'Sonnencreme LSF 30–50');
   if (t.carryOn && t.mode === 'flug') A(H, 'Durchsichtiger 1-Liter-Beutel für Flüssigkeiten');
@@ -797,7 +983,7 @@ function packList(t){
 
   // Technik
   const E = 'Technik';
-  A(E, 'Handy + Ladekabel'); A(E, 'Powerbank', '', t.mode === 'flug' ? 'nur im Handgepäck' : ''); A(E, 'Ladegerät mit 2 Anschlüssen'); A(E, 'Kopfhörer');
+  A(E, 'Handy + Ladekabel'); A(E, 'Powerbank', '', t.mode === 'flug' ? 'nur im Handgepäck' : day1 ? 'Navi und Fotos leeren den Akku' : ''); if (!day1) A(E, 'Ladegerät mit 2 Anschlüssen'); A(E, 'Kopfhörer');
   if (c && !PLUG_OK(c.plug)) A(E, `Reiseadapter Typ ${c.plug}`, '1×');
   if (t.interests.includes('foto')) A(E, 'Kamera + Speicherkarte / Handyspeicher frei machen');
   if (n >= 5) A(E, 'Mehrfachsteckdose (klein)');
@@ -896,7 +1082,8 @@ async function fetchPlaces(t){
     else if (g.amenity === 'marketplace') cat = 'food';
     else cat = 'kultur';
     const score = (g.wikidata ? 3 : 0) + (g.wikipedia ? 2 : 0) + (g.website ? 1 : 0) + (g.tourism === 'attraction' ? 1 : 0);
-    out.push({name, cat, score});
+    const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
+    out.push({name, cat, score, lat, lon, oh:g.opening_hours || null});
   });
   return out.sort((a,b) => b.score - a.score).slice(0, 60);
 }
@@ -972,8 +1159,8 @@ function viewHome(){
 const WSTEPS = ['Wohin und wann?','Wie reist du?','Wo wohnst du, was steht fest?','Was für eine Reise?'];
 function blankTrip(){
   const s = addDays(todayIso(), 3);
-  return {v:2, id:uid(), dest:null, destQ:'', start:s, end:addDays(s,2), people:1, mode:'flug', outbound:'', depTime:'', arrTime:'', inbound:'', retTime:'', carryOn:false,
-    stay:{name:'', addr:''}, fixed:[], type:'stadt', interests:['kultur','food'], budget:'mid',
+  return {v:3, id:uid(), dest:null, destQ:'', start:s, end:addDays(s,2), people:1, mode:'flug', outbound:'', depTime:'', arrTime:'', inbound:'', retTime:'', carryOn:false,
+    stay:{name:'', addr:''}, fixed:[], type:'stadt', interests:['kultur','food'], budget:'mid', pace:'normal', must:[],
     plan:null, places:[], weather:null, climate:null, packDone:{}, packHidden:{}, packCustom:[], prepDone:{}, todos:[], expenses:[], docs:[]};
 }
 function viewWizard(){
@@ -986,19 +1173,21 @@ function viewWizard(){
     <div id="w-sug" class="sug">${w.dest ? `<div class="info">${I('check','sm')} ${esc(w.dest.name)}${w.dest.region?', '+esc(w.dest.region):''}${w.dest.country?', '+esc(w.dest.country):''}</div>` : ''}</div>
     <div class="two"><div class="field"><label>Hinreise</label><input class="inp" type="date" id="w-start" value="${w.start}"></div>
     <div class="field"><label>Rückreise</label><input class="inp" type="date" id="w-end" value="${w.end}"></div></div>
+    ${w.start === w.end ? `<div class="info" style="margin-top:10px">${I('clock','sm')} Tagestrip: Im nächsten Schritt Ankunft und Rückfahrt eintragen, dann plant die App genau deine Stunden vor Ort.</div>` : ''}
     <div class="field"><label>Personen</label><div class="stepper"><button data-step="-1">−</button><b id="w-people">${w.people}</b><button data-step="1">+</button></div></div>`;
   if (s === 1) body = `
     <div class="field"><label>Verkehrsmittel</label>${seg(MODES,'mode')}</div>
     <div class="field"><label>Hinreise${w.mode==='auto'?'':' · Verbindung (optional)'}</label>${w.mode==='auto'?'':`<input class="inp" id="w-out" placeholder="${w.mode==='flug'?'z. B. EW9464':'z. B. ICE 123'}" value="${esc(w.outbound)}" style="margin-bottom:10px">`}
       <div class="two"><input class="inp" type="time" id="w-dep" value="${w.depTime}" aria-label="Abfahrt"><input class="inp" type="time" id="w-arr" value="${w.arrTime}" aria-label="Ankunft"></div>
       <div class="two xs muted" style="margin-top:4px;padding:0 4px"><span>Abfahrt</span><span>Ankunft (Ortszeit)</span></div></div>
+    ${w.start === w.end ? `<div class="xs muted" style="margin:-6px 4px 14px">Für Tagestrips wichtig: Ohne Ankunft und Rückfahrt plant die App 10–18 Uhr.</div>` : ''}
     <div class="field"><label>Rückreise${w.mode==='auto'?'':' · Verbindung (optional)'}</label>${w.mode==='auto'?'':`<input class="inp" id="w-in" placeholder="${w.mode==='flug'?'z. B. EW9467':'z. B. ICE 456'}" value="${esc(w.inbound)}" style="margin-bottom:10px">`}
       <div class="two"><input class="inp" type="time" id="w-ret" value="${w.retTime}" aria-label="Abfahrt zurück"><span></span></div>
       <div class="xs muted" style="margin-top:4px;padding:0 4px">Abfahrt zurück</div></div>
     ${w.mode==='flug' ? `<div class="group" style="margin-top:18px"><div class="cell"><div class="grow"><b>Nur Handgepäck</b><div class="sub">Packliste achtet auf 100-ml-Regel</div></div><button class="toggle ${w.carryOn?'on':''}" data-toggle="carryOn" aria-label="Nur Handgepäck"></button></div></div>` : ''}`;
   if (s === 2) body = `
-    <div class="field"><label>Unterkunft</label><input class="inp" id="w-stay" placeholder="Name (z. B. Hotel Arts)" value="${esc(w.stay.name)}"></div>
-    <input class="inp" id="w-addr" placeholder="Adresse" value="${esc(w.stay.addr)}" style="margin-top:10px">
+    ${w.start === w.end ? `<div class="info">Tagestrip ohne Übernachtung. Trag hier nur ein, was zeitlich fest ist.</div>` : `<div class="field"><label>Unterkunft</label><input class="inp" id="w-stay" placeholder="Name (z. B. Hotel Arts)" value="${esc(w.stay.name)}"></div>
+    <input class="inp" id="w-addr" placeholder="Adresse" value="${esc(w.stay.addr)}" style="margin-top:10px">`}
     ${sec('Feste Termine', 'Spiel, Konzert, Meeting')}
     ${w.fixed.length ? `<div class="group">${w.fixed.map((f,i) => `<div class="cell"><div class="ic hot">${I('clock','sm')}</div><div class="grow"><b>${esc(f.title)}</b><div class="sub">${fmtDay(f.date)}${f.time?' · '+esc(f.time):''}${f.place?' · '+esc(f.place):''}</div></div><button class="tbtn" data-delfix="${i}" aria-label="Entfernen">${I('x','sm')}</button></div>`).join('')}</div><div class="gap"></div>` : ''}
     <div class="card">
@@ -1010,9 +1199,11 @@ function viewWizard(){
   if (s === 3) body = `
     <div class="field"><label>Art der Reise</label>${chips(TYPES,'type')}</div>
     <div class="field"><label>Interessen</label>${chips(INTERESTS,'interests',true)}</div>
+    <div class="field"><label>Tempo</label>${seg(PACES,'pace')}<div class="xs muted" style="margin-top:6px;padding:0 4px">${w.pace==='ruhig'?'Später starten, längere Pausen, weniger Programm.':w.pace==='straff'?'Früh los, kurze Pausen, möglichst viel sehen.':'Ausgewogen mit kleinen Puffern.'}</div></div>
+    <div class="field"><label>Must-sees (optional)</label><input class="inp" id="w-must" placeholder="z. B. Elbphilharmonie, Speicherstadt" value="${esc((w.must||[]).join(', '))}"><div class="xs muted" style="margin-top:6px;padding:0 4px">Mit Komma trennen. Kommt sicher in den Plan.</div></div>
     <div class="field"><label>Budget</label>${seg(BUDGETS,'budget')}</div>`;
   return `<div class="steps">${WSTEPS.map((_,i)=>`<i class="${i<=s?'on':''}"></i>`).join('')}</div>
-    <div class="lt" style="font-size:1.65rem">${WSTEPS[s]}</div>${body}
+    <div class="lt" style="font-size:1.65rem">${s === 2 && w.start === w.end ? 'Was steht fest?' : WSTEPS[s]}</div>${body}
     <div class="row" style="margin-top:26px">${s>0?`<button class="btn ghost" style="width:auto;padding:14px 18px" data-act="wback">${I('left','sm')}</button>`:''}
       <button class="btn" data-act="wnext">${s===WSTEPS.length-1 ? (state.editing?'Speichern':'Reise erstellen') : 'Weiter'}</button></div>`;
 }
@@ -1022,9 +1213,11 @@ function readWizard(){
   if ($('#w-start')){ w.start = v('w-start') || w.start; w.end = v('w-end') || w.end; if (w.end < w.start) w.end = w.start; }
   if ($('#w-dep')){ w.outbound = (v('w-out')||'').trim(); w.depTime = v('w-dep'); w.arrTime = v('w-arr'); w.inbound = (v('w-in')||'').trim(); w.retTime = v('w-ret'); }
   if ($('#w-stay')){ w.stay = {name:v('w-stay').trim(), addr:v('w-addr').trim()}; }
+  if ($('#w-must')){ w.must = v('w-must').split(',').map(x => x.trim()).filter(Boolean).slice(0, 8); }
 }
 let sugTimer = null;
 function bindWizard(){
+  ['#w-start','#w-end'].forEach(id => { const el = $(id); if (el) el.addEventListener('change', () => { readWizard(); render(); }); });
   const inp = $('#w-dest'); if (!inp) return;
   inp.addEventListener('input', () => {
     clearTimeout(sugTimer); const q = inp.value.trim();
@@ -1045,7 +1238,7 @@ async function finishWizard(){
   const loader = document.createElement('div'); loader.className = 'loader';
   loader.innerHTML = `<div class="spin"></div><div><b>Plane ${esc(w.dest.name)} …</b><div class="small muted" style="margin-top:4px">Sehenswürdigkeiten, Wetter und Packliste</div></div>`;
   document.body.appendChild(loader);
-  const placesChanged = !old || old.dest?.name !== w.dest.name;
+  const placesChanged = !old || old.dest?.name !== w.dest.name || (w.places||[]).some(p => p.lat === undefined);
   await Promise.all([
     placesChanged || !w.places?.length ? fetchPlaces(w).then(p => { w.places = p; }).catch(() => { w.places = w.places || []; }) : null,
     fetchWeather(w).then(x => { if (x) w.weather = x; }).catch(() => {})
@@ -1081,7 +1274,8 @@ function viewToday(t){
     <div class="k">${hk}</div><div class="big">${hb}</div>
     <div class="meta">${fmtDay(t.start)} – ${fmtDay(t.end)}${lt ? ' · Ortszeit ' + lt : ''}</div>
     ${next ? `<div class="glass"><div class="xs" style="opacity:.75;font-weight:600;text-transform:uppercase;letter-spacing:.06em">${during ? 'Als Nächstes' : 'Los geht’s mit'}</div>
-      <div class="row" style="margin-top:4px"><b class="num">${esc(next.time||'')}</b><span class="grow">${esc(next.title)}</span>${next.map?`<a href="${esc(next.map)}" target="_blank" rel="noopener" style="color:#fff">${I('pin','sm')}</a>`:''}</div></div>` : ''}
+      <div class="row" style="margin-top:4px"><b class="num">${esc(next.time||'')}</b><span class="grow">${esc(next.title)}</span>${next.map?`<a href="${esc(next.map)}" target="_blank" rel="noopener" style="color:#fff">${I('pin','sm')}</a>`:''}</div>
+      ${during && t.plan?.engine ? `<button class="btn ghost" style="margin-top:10px;background:rgba(255,255,255,.16);color:#fff;border:0" data-act="replan-now">Spät dran? Ab jetzt neu planen</button>` : ''}</div>` : ''}
   </div>
   <div class="tiles" style="margin-top:12px;grid-template-columns:1fr 1fr 1fr">
     <a class="tile" style="min-height:0;align-items:center;text-align:center;gap:6px;color:var(--ink)" href="tel:${em}"><div class="ic hot">${I('phone','sm')}</div><span class="small"><b>Notruf</b><br><span class="muted">${em}</span></span></a>
@@ -1108,24 +1302,27 @@ function weatherBlock(t){
 /* ---------- Plan ---------- */
 function viewPlan(t){
   const p = t.plan; if (!p) return '<div class="empty">Kein Plan.</div>';
+  const oldPlan = !p.engine ? `<button class="info" style="display:block;width:100%;text-align:left;margin-top:10px;border:0" data-act="regen-new"><b>Neuer, schlauerer Tagesplan verfügbar.</b> Tippen, um ihn für diese Reise zu erstellen (eigene Änderungen gehen verloren).</button>` : '';
   const sel = p.days.find(d => d.date === state.day) || p.days.find(d => d.date === todayIso()) || p.days[0];
   state.day = sel.date;
   const done = sel.items.filter(i => i.done).length;
-  return `
+  return `${oldPlan}
   <div class="days" style="margin-top:8px">${p.days.map(d => { const x = parseD(d.date); return `<button class="day ${d.date===sel.date?'on':''}" data-day="${d.date}"><div class="w">${WD[x.getDay()]}</div><div class="n">${x.getDate()}</div></button>`; }).join('')}</div>
-  <div style="margin:18px 2px 8px"><div class="h2">${esc(sel.title)}</div><div class="small muted" style="margin-top:2px">${fmtLong(sel.date)} · ${done}/${sel.items.length} erledigt</div></div>
+  <div style="margin:18px 2px 8px"><div class="h2">${esc(sel.title)}</div><div class="small muted" style="margin-top:2px">${fmtLong(sel.date)} · ${done}/${sel.items.length} erledigt${sel.win ? ` · vor Ort ${toT(sel.win[0])}–${toT(sel.win[1])}` : ''}</div></div>
+  ${sel.note ? `<div class="info" style="margin-bottom:10px">${esc(sel.note)}</div>` : ''}
+  ${sel.date === todayIso() && t.plan.engine ? `<button class="btn ghost" style="margin-bottom:12px" data-act="replan-now">${I('clock','sm')}Ab jetzt neu planen</button>` : ''}
   <div class="tl">${sel.items.map(i => `
     <div class="ev ${i.fixed?'fx':''} ${i.done?'dn':''}">
-      <div class="t num ${i.fixed?'':'muted'}" style="${i.fixed?'color:var(--hot)':''}">${esc(i.time||'')}</div>
+      <div class="t num ${i.fixed?'':'muted'}" style="${i.fixed?'color:var(--hot)':''}">${esc(i.time||'')}${i.end && i.end !== i.time ? `<div class="xs muted" style="font-weight:500">bis ${esc(i.end)}</div>` : ''}</div>
       <div class="rail"><div class="dot"></div></div>
       <div class="body">
-        <div class="grow" data-edititem="${i.id}"><div class="ti ${i.done?'done-t':''}">${esc(i.title)}</div>${i.desc?`<div class="ds">${esc(i.desc)}</div>`:''}${i.fixed?'<div style="margin-top:6px"><span class="badge hot">Fix</span></div>':''}</div>
+        <div class="grow" data-edititem="${i.id}">${i.walk?`<div class="xs muted" style="margin-bottom:2px">↳ ${esc(i.walk)}</div>`:''}<div class="ti ${i.done?'done-t':''}">${esc(i.title)}</div>${i.desc?`<div class="ds">${esc(i.desc)}</div>`:''}${i.fixed?'<div style="margin-top:6px"><span class="badge hot">Fix</span></div>':i.must?'<div style="margin-top:6px"><span class="badge acc">Must-see</span></div>':''}</div>
         ${i.map?`<a class="pin" href="${esc(i.map)}" target="_blank" rel="noopener" aria-label="Karte">${I('pin','sm')}</a>`:''}
         <button class="check ${i.done?'on':''}" data-done="${i.id}" aria-label="Erledigt">${I('check','sm')}</button>
       </div>
     </div>`).join('') || '<div class="empty">Frei, nichts geplant.</div>'}</div>
   <button class="btn ghost" style="margin-top:14px" data-additem="${sel.date}">${I('plus','sm')}Eintrag hinzufügen</button>
-  <p class="xs muted" style="text-align:center;margin-top:16px">Tippe auf einen Eintrag zum Bearbeiten. ${(t.places||[]).length ? 'Orte aus OpenStreetMap.' : ''}</p>`;
+  <p class="xs muted" style="text-align:center;margin-top:16px">Tippe auf einen Eintrag zum Bearbeiten, Überspringen oder Verlängern. ${(t.places||[]).length ? 'Orte aus OpenStreetMap.' : ''}</p>`;
 }
 
 /* ---------- Packen ---------- */
@@ -1311,17 +1508,32 @@ function openItemEditor(t, dayDate, itemId){
     <div class="field"><label>Notiz</label><textarea class="inp" id="e-desc" rows="3" style="resize:none">${esc(it.desc||'')}</textarea></div>
     <div class="field"><label>Ort für die Karte</label><input class="inp" id="e-place" placeholder="optional, z. B. Sagrada Família"></div>
     ${it.map ? `<a class="btn ghost" style="margin-top:14px" href="${esc(it.map)}" target="_blank" rel="noopener">${I('pin','sm')}Auf der Karte öffnen</a>` : ''}
+    ${itemId && t.plan.engine && !it.fixed && it.kind !== 'reise' ? `<div class="two" style="margin-top:12px"><button class="btn ghost" id="e-skip">Überspringen</button><button class="btn ghost" id="e-longer">30 min länger</button></div><div class="xs muted" style="margin-top:6px;padding:0 4px">Der Rest des Tages wird danach neu geplant.</div>` : ''}
     <button class="btn" style="margin-top:12px" id="e-save">Speichern</button>
     ${itemId ? `<button class="btn danger" style="margin-top:10px" id="e-del">${I('trash','sm')}Löschen</button>` : ''}`,
   bg => {
     $('#e-save',bg).onclick = () => {
       const title = $('#e-title',bg).value.trim(); if (!title) return toast('Titel fehlt');
       const place = $('#e-place',bg).value.trim();
+      const changed = it.title !== title || it.time !== $('#e-time',bg).value;
       Object.assign(it, {time:$('#e-time',bg).value, title, desc:$('#e-desc',bg).value.trim()});
+      if (changed || !itemId){ it.own = true; delete it.end; }
       if (place) it.map = mapsQ(place + (t.dest?.name ? ', '+t.dest.name : ''));
       if (!itemId){ it.id = uid(); it.done = false; day.items.push(it); }
       day.items.sort((a,b)=>(toMin(a.time)??9999)-(toMin(b.time)??9999));
       save(); bg.remove(); render();
+    };
+    if ($('#e-skip',bg)) $('#e-skip',bg).onclick = () => {
+      t.skipped = [...new Set([...(t.skipped||[]), it.title])];
+      day.items = day.items.filter(i => i.id !== itemId);
+      replanDay(t, dayDate, toMin(it.time) ?? nowMin(), {skip:[it.title]});
+      save(); bg.remove(); render(); toast('Übersprungen, Rest neu geplant');
+    };
+    if ($('#e-longer',bg)) $('#e-longer',bg).onclick = () => {
+      const s0 = toMin(it.time) ?? nowMin(), e0 = (toMin(it.end) ?? s0 + (it.dur||60)) + 30;
+      it.end = toT(e0); it.dur = e0 - s0; it.own = true;
+      replanDay(t, dayDate, e0, {keepId:it.id});
+      save(); bg.remove(); render(); toast('Verlängert, Rest neu geplant');
     };
     if (itemId) $('#e-del',bg).onclick = () => { day.items = day.items.filter(i => i.id !== itemId); save(); bg.remove(); render(); };
   });
@@ -1409,6 +1621,8 @@ document.addEventListener('click', e => {
     case 'addtodo': { const v = $('#todo-in').value.trim(); if (!v) return; t.todos.push({id:uid(), t:v, done:false}); save(); render(); break; }
     case 'addpack': { const v = $('#pack-in').value.trim(); if (!v) return; t.packCustom = t.packCustom || []; t.packCustom.push({id:uid(), t:v}); save(); render(); break; }
     case 'unhide': t.packHidden = {}; save(); render(); break;
+    case 'regen-new': t.plan = generatePlan(t); save(); render(true); toast('Neuer Plan erstellt'); break;
+    case 'replan-now': { const date = todayIso(); if (!t.plan.days.some(d => d.date === date)) break; replanDay(t, date, nowMin() + 5); save(); state.tab = 'plan'; state.day = date; render(true); toast('Rest des Tages neu geplant'); break; }
   }
 });
 document.addEventListener('keydown', e => {
