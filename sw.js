@@ -1,8 +1,9 @@
 // Offline-Cache für Trip Assistant. VERSION erhöhen, um Updates auszuliefern.
-const VERSION = 'ta-v6';
+const VERSION = 'ta-v7';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(CORE.map(u => new Request(u, {cache:'reload'})))) // am HTTP-Cache vorbei, sonst landet die alte Version im neuen Cache.then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(CORE.map(u => new Request(u, {cache:'reload'})))).then(() => self.skipWaiting()));
+  // cache:'reload' = am HTTP-Cache vorbei, sonst landet die alte Version im neuen Cache
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('ta-') && k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim()));
